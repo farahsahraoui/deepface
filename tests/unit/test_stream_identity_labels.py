@@ -47,27 +47,22 @@ class StreamLabelTests(TestCase):
             )
         self.assertEqual(identities, ["farah", None])
 
-    def test_age_gender_only_for_unidentified(self):
+    def test_only_emotion_is_predicted(self):
         with patch.object(streaming.DeepFace, "analyze", side_effect=_demography) as analyze, \
-                patch.object(streaming, "overlay_age_gender", side_effect=lambda img, **kw: img) as age_gender:
-            streaming.perform_demography_analysis(
-                enable_face_analysis=True, img=self.img, faces_coordinates=self.faces,
-                detected_faces=self.crops, identities=["farah", None],
-            )
-        actions = [call.kwargs["actions"] for call in analyze.call_args_list]
-        self.assertEqual(actions, [("emotion",), ("age", "gender", "emotion")])
-        age_gender.assert_called_once()
-        self.assertEqual(age_gender.call_args.kwargs["x"], 400)
-
-    def test_without_identities_everyone_gets_age_gender(self):
-        with patch.object(streaming.DeepFace, "analyze", side_effect=_demography) as analyze, \
-                patch.object(streaming, "overlay_age_gender", side_effect=lambda img, **kw: img) as age_gender:
+                patch.object(streaming, "overlay_age_gender") as age_gender:
             streaming.perform_demography_analysis(
                 enable_face_analysis=True, img=self.img, faces_coordinates=self.faces,
                 detected_faces=self.crops,
             )
-        self.assertEqual(analyze.call_count, 2)
-        self.assertEqual(age_gender.call_count, 2)
+        actions = [call.kwargs["actions"] for call in analyze.call_args_list]
+        self.assertEqual(actions, [("emotion",), ("emotion",)])
+        age_gender.assert_not_called()
+
+    def test_age_and_gender_models_are_not_built(self):
+        with patch.object(streaming.DeepFace, "build_model") as build_model:
+            streaming.build_demography_models(enable_face_analysis=True)
+        built = [call.kwargs["model_name"] for call in build_model.call_args_list]
+        self.assertEqual(built, ["Emotion"])
 
     def test_name_bar_fits_at_image_bottom(self):
         img = streaming.overlay_name(self.img.copy(), "farah", x=10, y=300, w=150, h=170)
