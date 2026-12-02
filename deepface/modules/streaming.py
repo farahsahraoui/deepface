@@ -172,22 +172,12 @@ def analysis(
                 # perform_demography_analysis and perform_facial_recognition are using
                 # pre-detected faces, not using anything from img
 
-                # find who is who first, so age and gender can be skipped for known people
-                matches = identify_faces(
-                    detected_faces=detected_faces,
-                    db_path=db_path,
-                    detector_backend=detector_backend,
-                    distance_metric=distance_metric,
-                    model_name=model_name,
-                )
-
-                # emotion for everyone, age and gender only for unidentified faces
+                # emotion analysis (age and gender are not predicted)
                 img = perform_demography_analysis(
                     enable_face_analysis=enable_face_analysis,
                     img=img,
                     faces_coordinates=faces_coordinates,
                     detected_faces=detected_faces,
-                    identities=[match[0] for match in matches],
                 )
 
                 if debug is True:
@@ -202,7 +192,6 @@ def analysis(
                     detector_backend=detector_backend,
                     distance_metric=distance_metric,
                     model_name=model_name,
-                    matches=matches,
                 )
 
                 if debug is True:
@@ -405,10 +394,6 @@ def build_demography_models(enable_face_analysis: bool) -> None:
     """
     if enable_face_analysis is False:
         return
-    DeepFace.build_model(task="facial_attribute", model_name="Age")
-    logger.info("Age model is just built")
-    DeepFace.build_model(task="facial_attribute", model_name="Gender")
-    logger.info("Gender model is just built")
     DeepFace.build_model(task="facial_attribute", model_name="Emotion")
     logger.info("Emotion model is just built")
 
@@ -660,18 +645,15 @@ def perform_demography_analysis(
     img: NDArray[Any],
     faces_coordinates: List[Tuple[int, int, int, int, bool, float]],
     detected_faces: List[NDArray[Any]],
-    identities: Optional[List[Optional[str]]] = None,
 ) -> NDArray[Any]:
     """
-    Perform demography analysis on given image
+    Perform emotion analysis on given image (age and gender are not predicted)
     Args:
         enable_face_analysis (bool): Flag to enable face analysis.
         img (np.ndarray): image itself
         faces_coordinates (list): list of face coordinates as tuple with
             x, y, w and h values also is_real and antispoof_score keys
         detected_faces (list): list of extracted detected face images as numpy
-        identities (list): name of each face, None for unidentified ones. Age and gender
-            are only analyzed for unidentified faces; emotion is analyzed for everyone.
     Returns:
         img (np.ndarray): image with analyzed demography information
     """
@@ -679,13 +661,11 @@ def perform_demography_analysis(
         return img
     for idx, (x, y, w, h, is_real, antispoof_score) in enumerate(faces_coordinates):
         detected_face = detected_faces[idx]
-        is_identified = identities is not None and identities[idx] is not None
-        actions: Tuple[str, ...] = ("emotion",) if is_identified else ("age", "gender", "emotion")
         demographies: List[Dict[str, Any]] = cast(
             List[Dict[str, Any]],
             DeepFace.analyze(
                 img_path=detected_face,
-                actions=actions,
+                actions=("emotion",),
                 detector_backend="skip",
                 enforce_detection=False,
                 silent=True,
@@ -699,17 +679,6 @@ def perform_demography_analysis(
         demography: Dict[str, Any] = demographies[0]
 
         img = overlay_emotion(img=img, emotion_probas=demography["emotion"], x=x, y=y, w=w, h=h)
-        if is_identified:
-            continue
-        img = overlay_age_gender(
-            img=img,
-            apparent_age=demography["age"],
-            gender=demography["dominant_gender"][0:1],  # M or W
-            x=x,
-            y=y,
-            w=w,
-            h=h,
-        )
     return img
 
 
