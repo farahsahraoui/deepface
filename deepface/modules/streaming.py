@@ -172,19 +172,29 @@ def analysis(
                 # perform_demography_analysis and perform_facial_recognition are using
                 # pre-detected faces, not using anything from img
 
-                # age, gender and emotion analysis
+                # find who is who first, so age and gender can be skipped for known people
+                matches = identify_faces(
+                    detected_faces=detected_faces,
+                    db_path=db_path,
+                    detector_backend=detector_backend,
+                    distance_metric=distance_metric,
+                    model_name=model_name,
+                )
+
+                # emotion for everyone, age and gender only for unidentified faces
                 img = perform_demography_analysis(
                     enable_face_analysis=enable_face_analysis,
                     img=img,
                     faces_coordinates=faces_coordinates,
                     detected_faces=detected_faces,
+                    identities=[match[0] for match in matches],
                 )
 
                 if debug is True:
                     cv2.imwrite(f"freezed_{frame}_2.jpg", img)
 
-                # facial recogntion analysis
-                img = perform_facial_recognition(
+                # draw names and matched photos on top of the emotion panels
+                img, _ = perform_facial_recognition(
                     img=img,
                     faces_coordinates=faces_coordinates,
                     detected_faces=detected_faces,
@@ -192,6 +202,7 @@ def analysis(
                     detector_backend=detector_backend,
                     distance_metric=distance_metric,
                     model_name=model_name,
+                    matches=matches,
                 )
 
                 if debug is True:
@@ -336,10 +347,31 @@ def search_identity(
     target_img = cv2.resize(target_img, (IDENTIFIED_IMG_SIZE, IDENTIFIED_IMG_SIZE))
 
     return (
-        target_path.split("/")[-1],
+        identity_name(target_path=target_path, db_path=db_path),
         target_img,
         confidence,
     )
+
+
+def identity_name(target_path: str, db_path: str) -> str:
+    """
+    Turn a matched database image path into a person's name.
+        db/farah.jpg -> farah
+        db/farah/photo_1.jpg -> farah (sub folder name is the person's name)
+    Args:
+        target_path (str): path of the matched image in the database
+        db_path (str): database folder
+    Returns:
+        name (str): person's name
+    """
+    try:
+        relative = os.path.relpath(target_path, db_path)
+    except ValueError:  # e.g. different drives on windows
+        relative = os.path.basename(target_path)
+    parts = [part for part in relative.replace("\\", "/").split("/") if part not in ("", ".")]
+    if len(parts) > 1 and parts[0] != "..":
+        return parts[0]
+    return os.path.splitext(os.path.basename(target_path))[0]
 
 
 def __validate_opencv_gui() -> None:
@@ -533,6 +565,33 @@ def extract_facial_areas(
     return detected_faces
 
 
+def identify_faces(
+    detected_faces: List[NDArray[Any]],
+    db_path: str,
+    detector_backend: str,
+    distance_metric: str,
+    model_name: str,
+) -> List[Tuple[Optional[str], Optional[NDArray[Any]], float]]:
+    """
+    Search every detected face in the database
+    Args:
+        detected_faces (list): list of extracted detected face images as numpy
+        db_path, detector_backend, distance_metric, model_name: see search_identity
+    Returns:
+        matches (list): (name, matched image, confidence) per face, name is None if unknown
+    """
+    return [
+        search_identity(
+            detected_face=detected_face,
+            db_path=db_path,
+            detector_backend=detector_backend,
+            distance_metric=distance_metric,
+            model_name=model_name,
+        )
+        for detected_face in detected_faces
+    ]
+
+
 def perform_facial_recognition(
     img: NDArray[Any],
     detected_faces: List[NDArray[Any]],
@@ -541,7 +600,8 @@ def perform_facial_recognition(
     detector_backend: str,
     distance_metric: str,
     model_name: str,
-) -> NDArray[Any]:
+    matches: Optional[List[Tuple[Optional[str], Optional[NDArray[Any]], float]]] = None,
+) -> Tuple[NDArray[Any], List[Optional[str]]]:
     """
     Perform facial recognition
     Args:
@@ -558,22 +618,27 @@ def perform_facial_recognition(
             'euclidean', 'euclidean_l2', 'angular' (default is cosine).
         model_name (str): Model for face recognition. Options: VGG-Face, Facenet, Facenet512,
             OpenFace, DeepFace, DeepID, Dlib, ArcFace, SFace and GhostFaceNet (default is VGG-Face).
+        matches (list): results of identify_faces, searched here if not given
     Returns:
         img (np.ndarray): image with identified face informations
+        identities (list): name of each face in faces_coordinates, None if unidentified
     """
-    for idx, (x, y, w, h, is_real, antispoof_score) in enumerate(faces_coordinates):
-        detected_face = detected_faces[idx]
-        target_label, target_img, confidence = search_identity(
-            detected_face=detected_face,
+    if matches is None:
+        matches = identify_faces(
+            detected_faces=detected_faces,
             db_path=db_path,
             detector_backend=detector_backend,
             distance_metric=distance_metric,
             model_name=model_name,
         )
-        if target_label is None:
-            continue
+    identities: List[Optional[str]] = []
+    for idx, (x, y, w, h, is_real, antispoof_score) in enumerate(faces_coordinates):
+        target_label, target_img, confidence = matches[idx]
+        identities.append(target_label)
 
-        if target_img is None:
+        img = overlay_name(img=img, name=target_label, x=x, y=y, w=w, h=h)
+
+        if target_label is None or target_img is None:
             continue
 
         img = overlay_identified_face(
@@ -587,7 +652,7 @@ def perform_facial_recognition(
             confidence=confidence,
         )
 
-    return img
+    return img, identities
 
 
 def perform_demography_analysis(
@@ -595,6 +660,7 @@ def perform_demography_analysis(
     img: NDArray[Any],
     faces_coordinates: List[Tuple[int, int, int, int, bool, float]],
     detected_faces: List[NDArray[Any]],
+    identities: Optional[List[Optional[str]]] = None,
 ) -> NDArray[Any]:
     """
     Perform demography analysis on given image
@@ -604,6 +670,8 @@ def perform_demography_analysis(
         faces_coordinates (list): list of face coordinates as tuple with
             x, y, w and h values also is_real and antispoof_score keys
         detected_faces (list): list of extracted detected face images as numpy
+        identities (list): name of each face, None for unidentified ones. Age and gender
+            are only analyzed for unidentified faces; emotion is analyzed for everyone.
     Returns:
         img (np.ndarray): image with analyzed demography information
     """
@@ -611,11 +679,13 @@ def perform_demography_analysis(
         return img
     for idx, (x, y, w, h, is_real, antispoof_score) in enumerate(faces_coordinates):
         detected_face = detected_faces[idx]
+        is_identified = identities is not None and identities[idx] is not None
+        actions: Tuple[str, ...] = ("emotion",) if is_identified else ("age", "gender", "emotion")
         demographies: List[Dict[str, Any]] = cast(
             List[Dict[str, Any]],
             DeepFace.analyze(
                 img_path=detected_face,
-                actions=("age", "gender", "emotion"),
+                actions=actions,
                 detector_backend="skip",
                 enforce_detection=False,
                 silent=True,
@@ -629,6 +699,8 @@ def perform_demography_analysis(
         demography: Dict[str, Any] = demographies[0]
 
         img = overlay_emotion(img=img, emotion_probas=demography["emotion"], x=x, y=y, w=w, h=h)
+        if is_identified:
+            continue
         img = overlay_age_gender(
             img=img,
             apparent_age=demography["age"],
@@ -638,6 +710,41 @@ def perform_demography_analysis(
             w=w,
             h=h,
         )
+    return img
+
+
+def overlay_name(
+    img: NDArray[Any], name: Optional[str], x: int, y: int, w: int, h: int
+) -> NDArray[Any]:
+    """
+    Write the person's name in a bar attached to the bottom of the face box
+    Args:
+        img (np.ndarray): image itself
+        name (str): identified person's name, None shows "Unknown"
+        x (int): x coordinate of the face on the given image
+        y (int): y coordinate of the face on the given image
+        w (int): w coordinate of the face on the given image
+        h (int): h coordinate of the face on the given image
+    Returns:
+        img (np.ndarray): image with the name bar
+    """
+    label = name if name is not None else "Unknown"
+    # green for known people, gray for unknown ones (BGR)
+    bar_color = (80, 175, 76) if name is not None else (67, 67, 67)
+    bar_height = 24
+
+    # below the face if there is room, otherwise inside the bottom of the face box
+    top = y + h if y + h + bar_height <= img.shape[0] else y + h - bar_height
+    cv2.rectangle(img, (x, top), (x + w, top + bar_height), bar_color, cv2.FILLED)
+    cv2.putText(
+        img,
+        label,
+        (x + 5, top + bar_height - 7),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.6,
+        TEXT_COLOR,
+        1,
+    )
     return img
 
 
