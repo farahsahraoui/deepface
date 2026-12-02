@@ -13,6 +13,7 @@ import cv2
 # project dependencies
 from deepface import DeepFace
 from deepface.commons.logger import Logger
+from deepface.modules import hands as hand_utils
 
 logger = Logger()
 
@@ -37,6 +38,7 @@ def analysis(
     anti_spoofing: bool = False,
     output_path: Optional[str] = None,
     debug: bool = False,
+    count_fingers: bool = True,
 ) -> None:
     """
     Run real time face recognition and facial attribute analysis
@@ -69,10 +71,16 @@ def analysis(
 
         output_path (str): Path to save the output video. (default is None
             If None, no video is saved).
+
+        count_fingers (bool): show how many fingers each visible hand holds up
+            (default is True). Needs mediapipe.
     Returns:
         None
     """
     __validate_opencv_gui()
+
+    # finger counting is optional: if mediapipe is missing the stream still runs
+    hand_counter = hand_utils.build_hand_counter(enable=count_fingers)
 
     # initialize models
     build_demography_models(enable_face_analysis=enable_face_analysis)
@@ -130,8 +138,12 @@ def analysis(
         raw_img = img.copy()  # type: ignore[union-attr]
 
         faces_coordinates = []
+        hands: List[hand_utils.HandResult] = []
 
         if not freeze:
+            if hand_counter is not None:
+                hands = hand_counter.detect(raw_img)
+
             faces_coordinates = grab_facial_areas(
                 img=img, detector_backend=detector_backend, anti_spoofing=anti_spoofing
             )
@@ -148,6 +160,8 @@ def analysis(
                 frame_threshold=frame_threshold,
                 num_frames_with_faces=num_frames_with_faces,
             )
+
+            img = hand_utils.overlay_hands(img=img, hands=hands)
 
             num_frames_with_faces = num_frames_with_faces + 1 if len(faces_coordinates) else 0
 
@@ -194,6 +208,9 @@ def analysis(
                     model_name=model_name,
                 )
 
+                # finger counts from the moment of the freeze
+                img = hand_utils.overlay_hands(img=img, hands=hands)
+
                 if debug is True:
                     cv2.imwrite(f"freezed_{frame}_3.jpg", img)
 
@@ -224,6 +241,8 @@ def analysis(
             break
 
     # Release resources
+    if hand_counter is not None:
+        hand_counter.close()
     cap.release()
     if video_writer:
         video_writer.release()

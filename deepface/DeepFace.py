@@ -563,6 +563,7 @@ def stream(
     anti_spoofing: bool = False,
     output_path: Optional[str] = None,
     debug: bool = False,
+    count_fingers: bool = True,
 ) -> None:
     """
     Run real time face recognition and facial attribute analysis
@@ -597,6 +598,10 @@ def stream(
 
         debug (bool): set this to True to save frame outcomes
 
+        count_fingers (bool): show how many fingers each visible hand holds up. Needs
+            mediapipe (pip install mediapipe); the stream runs without it if it is
+            missing (default is True).
+
     Returns:
         None
     """
@@ -616,6 +621,7 @@ def stream(
         anti_spoofing=anti_spoofing,
         output_path=output_path,
         debug=debug,
+        count_fingers=count_fingers,
     )
 
 
