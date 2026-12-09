@@ -1,9 +1,13 @@
 # built-in dependencies
 import os
 from importlib import metadata
+import threading
 import time
-from typing import List, Tuple, Optional, cast, Dict, Any
 import traceback
+import unicodedata
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 
 # 3rd party dependencies
 import numpy as np
@@ -24,8 +28,29 @@ os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 IDENTIFIED_IMG_SIZE = 112
 TEXT_COLOR = (255, 255, 255)
 
+# emotion labels shown on screen
+EMOTION_LABELS_FR = {
+    "angry": "colère",
+    "disgust": "dégoût",
+    "fear": "peur",
+    "happy": "joie",
+    "sad": "tristesse",
+    "surprise": "surprise",
+    "neutral": "neutre",
+}
 
-# pylint: disable=unused-variable, too-many-positional-arguments
+# fonts able to draw accented letters, tried in order (windows, linux, mac)
+FONT_CANDIDATES = (
+    "arial.ttf",
+    "segoeui.ttf",
+    "DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/Library/Fonts/Arial.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+)
+
+
+# pylint: disable=unused-variable, too-many-positional-arguments, unused-argument
 def analysis(
     db_path: str,
     model_name: str = "VGG-Face",
@@ -63,14 +88,18 @@ def analysis(
         source (Any): The source for the video stream (default is 0, which represents the
             default camera).
 
-        time_threshold (int): The time threshold (in seconds) for face recognition (default is 5).
+        time_threshold (int): how many seconds a recognized person keeps their name before
+            the database is searched again for them (default is 5). The video itself never
+            freezes: faces are analyzed continuously in the background.
 
-        frame_threshold (int): The frame threshold for face recognition (default is 5).
+        frame_threshold (int): no longer used, kept so existing calls still work.
 
         anti_spoofing (boolean): Flag to enable anti spoofing (default is False).
 
         output_path (str): Path to save the output video. (default is None
             If None, no video is saved).
+
+        debug (bool): set this to True to log how long each analysis takes
 
         count_fingers (bool): show how many fingers each visible hand holds up
             (default is True). Needs mediapipe.
@@ -124,129 +153,377 @@ def analysis(
         cap.release()
         raise ValueError(f"Cannot open video output: {output_path}")
 
-    freezed_img = None
-    freeze = False
-    num_frames_with_faces = 0
-    tic = time.time()
-    frame = 0
+    # live cameras (webcam, IP camera) are read in a background thread that keeps only the
+    # newest frame, so the picture never lags behind because of an old buffered frame
+    reader = LatestFrameReader(cap) if is_live_source(source) else None
 
-    while True:
-        has_frame, img = cap.read()
-        if not has_frame:
-            break
+    # faces and hands are analyzed in their own background threads on the newest frame,
+    # while this loop shows every frame with the most recent results drawn on top
+    face_worker = AnalysisWorker(
+        FaceAnalyzer(
+            db_path=db_path,
+            model_name=model_name,
+            detector_backend=detector_backend,
+            distance_metric=distance_metric,
+            enable_face_analysis=enable_face_analysis,
+            anti_spoofing=anti_spoofing,
+            recheck_seconds=time_threshold,
+            debug=debug,
+        ),
+        name="face-analysis",
+    )
+    hand_worker = (
+        AnalysisWorker(hand_counter.detect, name="hand-analysis")
+        if hand_counter is not None
+        else None
+    )
 
-        raw_img = img.copy()  # type: ignore[union-attr]
+    frame_interval = 1.0 / fps if reader is None and fps and fps > 0 else 0.0
+    last_shown = 0.0
 
-        faces_coordinates = []
-        hands: List[hand_utils.HandResult] = []
+    try:
+        while True:
+            if reader is not None:
+                has_frame, img = reader.read()
+            else:
+                has_frame, img = cap.read()
+            if not has_frame or img is None:
+                break
 
-        if not freeze:
-            if hand_counter is not None:
-                hands = hand_counter.detect(raw_img)
+            face_worker.submit(img)
+            if hand_worker is not None:
+                hand_worker.submit(img)
 
-            faces_coordinates = grab_facial_areas(
-                img=img, detector_backend=detector_backend, anti_spoofing=anti_spoofing
+            faces: List[FaceResult] = face_worker.latest() or []
+            hands: List[hand_utils.HandResult] = (
+                (hand_worker.latest() or []) if hand_worker is not None else []
             )
 
-            # use raw_img otherwise countdown number will appear in the middle of the face
-            detected_faces = extract_facial_areas(img=raw_img, faces_coordinates=faces_coordinates)
-
-            img = highlight_facial_areas(img=img, faces_coordinates=faces_coordinates)
-
-            # highlight how many seconds required to freeze in the middle of detected face
-            img = countdown_to_freeze(
-                img=img,
-                faces_coordinates=faces_coordinates,
-                frame_threshold=frame_threshold,
-                num_frames_with_faces=num_frames_with_faces,
+            display_img = draw_results(
+                img=img.copy(), faces=faces, hands=hands, anti_spoofing=anti_spoofing
             )
 
-            img = hand_utils.overlay_hands(img=img, hands=hands)
+            # Save the frame to output video if writer is initialized
+            if video_writer:
+                video_writer.write(display_img)
 
-            num_frames_with_faces = num_frames_with_faces + 1 if len(faces_coordinates) else 0
+            # a video file plays at its own speed instead of as fast as it can be decoded
+            if frame_interval:
+                wait = frame_interval - (time.time() - last_shown)
+                if wait > 0:
+                    time.sleep(wait)
+                last_shown = time.time()
 
-            freeze = num_frames_with_faces > 0 and num_frames_with_faces % frame_threshold == 0
-
-            if freeze:
-                frame += 1
-
-                # restore raw image to get rid of countdown informtion
-                img = raw_img.copy()
-
-                # add analyze results into img
-                img = highlight_facial_areas(
-                    img=img, faces_coordinates=faces_coordinates, anti_spoofing=anti_spoofing
-                )
-
-                if debug is True:
-                    cv2.imwrite(f"freezed_{frame}_0.jpg", detected_faces[0])
-                    cv2.imwrite(f"freezed_{frame}_1.jpg", img)
-
-                # note: faces already detected from img (original one) in grab_facial_areas()
-                # perform_demography_analysis and perform_facial_recognition are using
-                # pre-detected faces, not using anything from img
-
-                # emotion analysis (age and gender are not predicted)
-                img = perform_demography_analysis(
-                    enable_face_analysis=enable_face_analysis,
-                    img=img,
-                    faces_coordinates=faces_coordinates,
-                    detected_faces=detected_faces,
-                )
-
-                if debug is True:
-                    cv2.imwrite(f"freezed_{frame}_2.jpg", img)
-
-                # draw names and matched photos on top of the emotion panels
-                img, _ = perform_facial_recognition(
-                    img=img,
-                    faces_coordinates=faces_coordinates,
-                    detected_faces=detected_faces,
-                    db_path=db_path,
-                    detector_backend=detector_backend,
-                    distance_metric=distance_metric,
-                    model_name=model_name,
-                )
-
-                # finger counts from the moment of the freeze
-                img = hand_utils.overlay_hands(img=img, hands=hands)
-
-                if debug is True:
-                    cv2.imwrite(f"freezed_{frame}_3.jpg", img)
-
-                # freeze the img after analysis
-                freezed_img = img.copy()
-
-                # start counter for freezing
-                tic = time.time()
-                logger.info("freezed")
-
-        elif freeze and time.time() - tic > time_threshold:
-            freeze = False
-            freezed_img = None
-            # reset counter for freezing
-            tic = time.time()
-            logger.info("Freeze released")
-
-        # count how many seconds required to relased freezed image in the left up area
-        freezed_img = countdown_to_release(img=freezed_img, tic=tic, time_threshold=time_threshold)
-        display_img = img if freezed_img is None else freezed_img
-
-        # Save the frame to output video if writer is initialized
+            cv2.imshow("img", display_img)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                break
+    finally:
+        # Release resources
+        face_worker.stop()
+        if hand_worker is not None:
+            hand_worker.stop()
+        if reader is not None:
+            reader.stop()
+        if hand_counter is not None:
+            hand_counter.close()
+        cap.release()
         if video_writer:
-            video_writer.write(display_img)
+            video_writer.release()
+        cv2.destroyAllWindows()
 
-        cv2.imshow("img", display_img)
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
 
-    # Release resources
-    if hand_counter is not None:
-        hand_counter.close()
-    cap.release()
-    if video_writer:
-        video_writer.release()
-    cv2.destroyAllWindows()
+def is_live_source(source: Any) -> bool:
+    """
+    A webcam index or a network stream (IP Webcam, rtsp, ...) is live: only its newest
+        frame matters. A video file is not: every frame of it should be shown.
+    """
+    if isinstance(source, int):
+        return True
+    text = str(source).strip().lower()
+    return text.isdigit() or text.startswith(
+        ("http://", "https://", "rtsp://", "rtsps://", "rtmp://", "udp://", "tcp://")
+    )
+
+
+class LatestFrameReader:  # pylint: disable=too-many-instance-attributes
+    """
+    Reads a live video source in a background thread and keeps only the newest frame.
+        Cameras, IP cameras above all, queue frames up while the program is busy. Reading
+        them all as they arrive means the window always shows what the camera sees now.
+    """
+
+    def __init__(self, cap: Any):
+        self._cap = cap
+        self._cond = threading.Condition()
+        self._frame: Optional[NDArray[Any]] = None
+        self._frame_id = 0
+        self._shown_id = 0
+        self._ended = False
+        self._stopped = threading.Event()
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:  # pylint: disable=broad-except
+            pass
+        self._thread = threading.Thread(target=self._run, name="frame-reader", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stopped.is_set():
+            has_frame, img = self._cap.read()
+            with self._cond:
+                if not has_frame or img is None:
+                    self._ended = True
+                else:
+                    self._frame = img
+                    self._frame_id += 1
+                self._cond.notify_all()
+            if self._ended:
+                return
+
+    def read(self, timeout: float = 5.0) -> Tuple[bool, Optional[NDArray[Any]]]:
+        """
+        Wait for a frame newer than the last one returned.
+        Returns:
+            (has_frame, frame). has_frame is False once the source stops sending frames.
+            If no new frame comes within timeout, the last one is returned again so the
+            window stays responsive.
+        """
+        with self._cond:
+            self._cond.wait_for(
+                lambda: self._ended or self._frame_id > self._shown_id, timeout=timeout
+            )
+            if self._frame_id > self._shown_id:
+                self._shown_id = self._frame_id
+                return True, self._frame
+            if self._ended:
+                return False, None
+            return self._frame is not None, self._frame
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._thread.join(timeout=2)
+
+
+class AnalysisWorker:
+    """
+    Runs a slow function in a background thread on the newest frame it was given.
+        Frames that arrive while it is busy are skipped, so it never falls behind, and
+        the display loop can keep showing every frame with the latest result.
+    """
+
+    def __init__(self, func: Callable[[NDArray[Any]], Any], name: str):
+        self._func = func
+        self._cond = threading.Condition()
+        self._pending: Optional[NDArray[Any]] = None
+        self._result: Any = None
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def submit(self, img: NDArray[Any]) -> None:
+        """Hand over the newest frame. A frame that was not picked up yet is replaced."""
+        with self._cond:
+            self._pending = img
+            self._cond.notify()
+
+    def latest(self) -> Any:
+        """The result of the most recent analysis, None before the first one is done."""
+        with self._cond:
+            return self._result
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                self._cond.wait_for(lambda: self._stopped or self._pending is not None)
+                if self._stopped:
+                    return
+                img = cast(NDArray[Any], self._pending)
+                self._pending = None
+            try:
+                result = self._func(img)
+            except Exception as err:  # pylint: disable=broad-except
+                logger.error(f"{self._thread.name} failed: {err} - {traceback.format_exc()}")
+                continue
+            with self._cond:
+                self._result = result
+
+    def stop(self) -> None:
+        with self._cond:
+            self._stopped = True
+            self._cond.notify_all()
+        # the current analysis may take a moment, do not wait for it forever
+        self._thread.join(timeout=5)
+
+
+@dataclass
+class FaceResult:
+    """What the stream shows for one face."""
+
+    coordinates: Tuple[int, int, int, int, bool, float]
+    emotion: Optional[Dict[str, float]] = None
+    name: Optional[str] = None
+    target_img: Optional[NDArray[Any]] = None
+    confidence: float = 0
+
+
+class FaceAnalyzer:  # pylint: disable=too-many-instance-attributes, too-few-public-methods
+    """
+    Finds the faces in a frame, reads their emotion and recognizes who they are.
+        Searching the database is the slowest step, so a face that stays in view keeps its
+        name and is searched again only every recheck_seconds (every second if unknown).
+        Emotions are read on every pass and smoothed a little so they do not flicker.
+    """
+
+    UNKNOWN_RECHECK_SECONDS = 1.0
+    EMOTION_SMOOTHING = 0.5  # weight of the newest reading
+
+    def __init__(
+        self,
+        db_path: str,
+        model_name: str,
+        detector_backend: str,
+        distance_metric: str,
+        enable_face_analysis: bool,
+        anti_spoofing: bool,
+        recheck_seconds: float,
+        debug: bool = False,
+    ):
+        self.db_path = db_path
+        self.model_name = model_name
+        self.detector_backend = detector_backend
+        self.distance_metric = distance_metric
+        self.enable_face_analysis = enable_face_analysis
+        self.anti_spoofing = anti_spoofing
+        self.recheck_seconds = recheck_seconds
+        self.debug = debug
+        # faces seen in the previous pass, with when they were last searched
+        self._tracks: List[Tuple[FaceResult, float]] = []
+
+    def __call__(self, img: NDArray[Any]) -> List[FaceResult]:
+        tic = time.time()
+        faces_coordinates = grab_facial_areas(
+            img=img, detector_backend=self.detector_backend, anti_spoofing=self.anti_spoofing
+        )
+        detected_faces = extract_facial_areas(img=img, faces_coordinates=faces_coordinates)
+
+        now = time.time()
+        results: List[FaceResult] = []
+        tracks: List[Tuple[FaceResult, float]] = []
+        unmatched = list(self._tracks)
+        for coordinates, detected_face in zip(faces_coordinates, detected_faces):
+            previous = _pop_closest_track(unmatched, coordinates)
+            face = FaceResult(coordinates=coordinates)
+
+            if self.enable_face_analysis:
+                emotion = analyze_emotion(detected_face)
+                if emotion is not None and previous is not None and previous[0].emotion:
+                    emotion = _blend(previous[0].emotion, emotion, self.EMOTION_SMOOTHING)
+                face.emotion = emotion
+
+            checked_at = now
+            needs_search = True
+            if previous is not None:
+                last, last_checked = previous
+                wait = (
+                    self.recheck_seconds if last.name is not None else self.UNKNOWN_RECHECK_SECONDS
+                )
+                if now - last_checked < wait:
+                    face.name, face.target_img, face.confidence = (
+                        last.name,
+                        last.target_img,
+                        last.confidence,
+                    )
+                    checked_at = last_checked
+                    needs_search = False
+            if needs_search:
+                face.name, face.target_img, face.confidence = search_identity(
+                    detected_face=detected_face,
+                    db_path=self.db_path,
+                    detector_backend=self.detector_backend,
+                    distance_metric=self.distance_metric,
+                    model_name=self.model_name,
+                )
+
+            results.append(face)
+            tracks.append((face, checked_at))
+
+        self._tracks = tracks
+        if self.debug:
+            logger.info(f"analyzed {len(results)} face(s) in {time.time() - tic:.2f}s")
+        return results
+
+
+def _pop_closest_track(
+    tracks: List[Tuple[FaceResult, float]],
+    coordinates: Tuple[int, int, int, int, bool, float],
+) -> Optional[Tuple[FaceResult, float]]:
+    """Take out the previous face that overlaps this one the most, if any overlaps enough."""
+    best_idx, best_iou = -1, 0.3
+    for idx, (face, _) in enumerate(tracks):
+        iou = _iou(face.coordinates[:4], coordinates[:4])
+        if iou > best_iou:
+            best_idx, best_iou = idx, iou
+    return tracks.pop(best_idx) if best_idx >= 0 else None
+
+
+def _iou(a: Sequence[int], b: Sequence[int]) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    ix = max(0, min(ax + aw, bx + bw) - max(ax, bx))
+    iy = max(0, min(ay + ah, by + bh) - max(ay, by))
+    inter = ix * iy
+    union = aw * ah + bw * bh - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _blend(old: Dict[str, float], new: Dict[str, float], weight: float) -> Dict[str, float]:
+    return {key: weight * value + (1 - weight) * old.get(key, value) for key, value in new.items()}
+
+
+def analyze_emotion(detected_face: NDArray[Any]) -> Optional[Dict[str, float]]:
+    """Emotion probabilities (0-100) of an already cropped face."""
+    demographies: List[Dict[str, Any]] = cast(
+        List[Dict[str, Any]],
+        DeepFace.analyze(
+            img_path=detected_face,
+            actions=("emotion",),
+            detector_backend="skip",
+            enforce_detection=False,
+            silent=True,
+        ),
+    )
+    if len(demographies) == 0:
+        return None
+    return {key: float(value) for key, value in demographies[0]["emotion"].items()}
+
+
+def draw_results(
+    img: NDArray[Any],
+    faces: List[FaceResult],
+    hands: List[hand_utils.HandResult],
+    anti_spoofing: bool = False,
+) -> NDArray[Any]:
+    """Draw the latest analysis results onto a frame."""
+    for face in faces:
+        x, y, w, h, _, _ = face.coordinates
+        img = highlight_facial_areas(
+            img=img, faces_coordinates=[face.coordinates], anti_spoofing=anti_spoofing
+        )
+        if face.emotion:
+            img = overlay_emotion(img=img, emotion_probas=face.emotion, x=x, y=y, w=w, h=h)
+        img = overlay_name(img=img, name=face.name, x=x, y=y, w=w, h=h)
+        if face.name is not None and face.target_img is not None:
+            img = overlay_identified_face(
+                img=img,
+                target_img=face.target_img,
+                label=face.name,
+                x=x,
+                y=y,
+                w=w,
+                h=h,
+                confidence=face.confidence,
+            )
+    return hand_utils.overlay_hands(img=img, hands=hands)
 
 
 def build_facial_recognition_model(model_name: str) -> None:
@@ -329,7 +606,21 @@ def search_identity(
     confidence = candidate["confidence"]
     logger.info(f"Hello, {target_path} (confidence: {confidence}%)")
 
-    # load found identity image - extracted if possible
+    target_img = load_identity_image(target_path=target_path, detector_backend=detector_backend)
+
+    return (
+        identity_name(target_path=target_path, db_path=db_path),
+        target_img,
+        confidence,
+    )
+
+
+@lru_cache(maxsize=128)
+def load_identity_image(target_path: str, detector_backend: str) -> NDArray[Any]:
+    """
+    The matched database photo, cropped to its face when it has exactly one, at
+        IDENTIFIED_IMG_SIZE. Cached, because the same person is matched again and again.
+    """
     target_objs: List[Dict[str, Any]] = cast(
         List[Dict[str, Any]],
         DeepFace.extract_faces(
@@ -343,22 +634,13 @@ def search_identity(
     # extract facial area of the identified image if and only if it has one face
     # otherwise, show image as is
     if len(target_objs) == 1:
-        # extract 1st item directly
-        target_obj = target_objs[0]
-        target_img = target_obj["face"]
-        target_img *= 255
+        target_img = target_objs[0]["face"] * 255
         target_img = target_img[:, :, ::-1]
     else:
         target_img = cv2.imread(target_path)
 
-    # resize anyway
-    target_img = cv2.resize(target_img, (IDENTIFIED_IMG_SIZE, IDENTIFIED_IMG_SIZE))
-
-    return (
-        identity_name(target_path=target_path, db_path=db_path),
-        target_img,
-        confidence,
-    )
+    resized = cv2.resize(target_img, (IDENTIFIED_IMG_SIZE, IDENTIFIED_IMG_SIZE))
+    return cast(NDArray[Any], resized.astype(np.uint8))
 
 
 def identity_name(target_path: str, db_path: str) -> str:
@@ -679,25 +961,10 @@ def perform_demography_analysis(
     if enable_face_analysis is False:
         return img
     for idx, (x, y, w, h, is_real, antispoof_score) in enumerate(faces_coordinates):
-        detected_face = detected_faces[idx]
-        demographies: List[Dict[str, Any]] = cast(
-            List[Dict[str, Any]],
-            DeepFace.analyze(
-                img_path=detected_face,
-                actions=("emotion",),
-                detector_backend="skip",
-                enforce_detection=False,
-                silent=True,
-            ),
-        )
-
-        if len(demographies) == 0:
+        emotion = analyze_emotion(detected_faces[idx])
+        if emotion is None:
             continue
-
-        # safe to access 1st index because detector backend is skip
-        demography: Dict[str, Any] = demographies[0]
-
-        img = overlay_emotion(img=img, emotion_probas=demography["emotion"], x=x, y=y, w=w, h=h)
+        img = overlay_emotion(img=img, emotion_probas=emotion, x=x, y=y, w=w, h=h)
     return img
 
 
@@ -992,6 +1259,73 @@ def overlay_identified_face(
     return img
 
 
+@lru_cache(maxsize=8)
+def _load_font(size: int) -> Any:
+    """A truetype font of the given pixel size, or None if Pillow or a font is missing."""
+    try:
+        # pylint: disable=import-outside-toplevel
+        from PIL import ImageFont
+    except ImportError:
+        return None
+    for candidate in FONT_CANDIDATES:
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            continue
+    try:
+        return ImageFont.load_default(size=size)  # Pillow 10.1 or newer
+    except (TypeError, OSError):
+        return None
+
+
+@lru_cache(maxsize=256)
+def _text_mask(text: str, size: int) -> Optional[Tuple[NDArray[Any], int]]:
+    """The text drawn once as a grayscale mask, with its ascent. Cached per label."""
+    font = _load_font(size)
+    if font is None:
+        return None
+    # pylint: disable=import-outside-toplevel
+    from PIL import Image, ImageDraw
+
+    ascent, descent = font.getmetrics()
+    width = max(1, int(font.getlength(text)) + 2)
+    canvas = Image.new("L", (width, ascent + descent))
+    ImageDraw.Draw(canvas).text((0, 0), text, font=font, fill=255)
+    return np.asarray(canvas), ascent
+
+
+def put_text(
+    img: NDArray[Any],
+    text: str,
+    org: Tuple[int, int],
+    color: Tuple[int, int, int] = TEXT_COLOR,
+    size: int = 15,
+) -> NDArray[Any]:
+    """
+    Write text that may hold accents (é, è, û, ...), which cv2.putText cannot draw.
+        org is the bottom left corner of the text, as in cv2.putText. Falls back to
+        cv2.putText without accents if Pillow or a font is missing.
+    """
+    rendered = _text_mask(text, size)
+    if rendered is None:
+        plain = "".join(
+            c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c)
+        )
+        cv2.putText(img, plain, org, cv2.FONT_HERSHEY_SIMPLEX, size / 30, color, 1)
+        return img
+
+    mask, ascent = rendered
+    x, y = int(org[0]), int(org[1]) - ascent
+    x0, y0 = max(x, 0), max(y, 0)
+    x1, y1 = min(x + mask.shape[1], img.shape[1]), min(y + mask.shape[0], img.shape[0])
+    if x0 >= x1 or y0 >= y1:
+        return img
+    alpha = mask[y0 - y : y1 - y, x0 - x : x1 - x, None].astype(np.float32) / 255
+    roi = img[y0:y1, x0:x1].astype(np.float32)
+    img[y0:y1, x0:x1] = (roi * (1 - alpha) + np.array(color, np.float32) * alpha).astype(img.dtype)
+    return img
+
+
 def overlay_emotion(
     img: NDArray[Any], emotion_probas: Dict[str, float], x: int, y: int, w: int, h: int
 ) -> NDArray[Any]:
@@ -1038,7 +1372,7 @@ def overlay_emotion(
         cv2.addWeighted(overlay, opacity, img, 1 - opacity, 0, img)
 
     for index, (current_emotion, score) in enumerate(emotions):
-        emotion_label = f"{current_emotion} "
+        emotion_label = EMOTION_LABELS_FR.get(current_emotion, current_emotion)
         emotion_score = score / 100
 
         filled_bar_x = 35  # this is the size if an emotion is 100%
@@ -1050,15 +1384,7 @@ def overlay_emotion(
             text_location_x = x + w
 
             if text_location_y < y + h:
-                cv2.putText(
-                    img,
-                    emotion_label,
-                    (text_location_x, text_location_y),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (255, 255, 255),
-                    1,
-                )
+                put_text(img, emotion_label, (text_location_x, text_location_y), TEXT_COLOR)
 
                 cv2.rectangle(
                     img,
@@ -1077,15 +1403,7 @@ def overlay_emotion(
             text_location_x = x - IDENTIFIED_IMG_SIZE
 
             if text_location_y <= y + h:
-                cv2.putText(
-                    img,
-                    emotion_label,
-                    (text_location_x, text_location_y),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (255, 255, 255),
-                    1,
-                )
+                put_text(img, emotion_label, (text_location_x, text_location_y), TEXT_COLOR)
 
                 cv2.rectangle(
                     img,
