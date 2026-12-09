@@ -587,16 +587,18 @@ def stream(
         source (Any): The source for the video stream (default is 0, which represents the
             default camera).
 
-        time_threshold (int): The time threshold (in seconds) for face recognition (default is 5).
+        time_threshold (int): how many seconds a recognized person keeps their name before
+            the database is searched again for them (default is 5). The video itself never
+            freezes: faces are analyzed continuously in the background.
 
-        frame_threshold (int): The frame threshold for face recognition (default is 5).
+        frame_threshold (int): no longer used, kept so existing calls still work.
 
         anti_spoofing (boolean): Flag to enable anti spoofing (default is False).
 
         output_path (str): Path to save the output video. (default is None
             If None, no video is saved).
 
-        debug (bool): set this to True to save frame outcomes
+        debug (bool): set this to True to log how long each analysis takes
 
         count_fingers (bool): show how many fingers each visible hand holds up. Needs
             mediapipe (pip install mediapipe); the stream runs without it if it is
